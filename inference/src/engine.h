@@ -1,5 +1,6 @@
 #pragma once
 #include <cstdint>
+#include <new>
 #include <cstring>
 #include <cmath>
 #include <vector>
@@ -14,9 +15,11 @@
 //
 // Activations stay in uint8 between layers (post-ReLU = unsigned).
 // Static calibrated scales — zero runtime quantization overhead.
-// im2col operates on bytes (4× less data than FP32).
-// dpbusd GEMM with spatial-packed layout + OC tiling.
-// Only FP32 at: first conv, shortcut convs, residual add points.
+// Production path (Engine::forward): NHWC activations + indirection
+// buffer + 6px x 16OC dpbusd micro-kernel — no im2col, no repack.
+// Reference path (conv2d_ternary_from_u8): NCHW byte im2col + spatial-packed
+// dpbusd GEMM with 14-OC tiling; kept for the debug tools.
+// Only FP32 at: first conv, shortcut outputs, residual add points.
 // ═══════════════════════════════════════════════════════════════
 
 // Allocator that skips zero-initialization for POD types.
@@ -642,10 +645,9 @@ static void conv2d_ternary_from_u8(const TensorU8& input, const FusedConv& layer
                 std::chrono::high_resolution_clock::now() - _t0).count();
         }
 
-        // ── dpbusd GEMM: 8-OC register-tiled — distributed across thread team ──
-        // 8 accumulators in YMM registers (no stack spills).
-        // Register budget: 8 acc + 1 activation + 1 weight(reused) = 10 of 16 YMM.
-        // 2× activation reuse vs 16-OC (was 2.7× worse with 6-OC).
+        // ── dpbusd GEMM: 14-OC register-tiled — distributed across thread team ──
+        // 14 accumulators + 1 activation + 1 broadcast weight = 16 of 16 YMM.
+        // (gcc keeps 3 weight-row pointers on the stack; see docs/optimization_journal.md)
         const int OC_TILE = 14;
         int n_jg = cc8 / 8;
         auto _tg0 = std::chrono::high_resolution_clock::now();
@@ -918,6 +920,113 @@ static std::vector<float> fc_forward(const Tensor& input, const FC& fc) {
     return output;
 }
 
+// ─── NHWC indirection conv (production path) ───────────────
+//
+// Activations are channels-last (NHWC) u8, so the C input channels of every
+// pixel are contiguous. An indirection table holds, for each 6-pixel tile and
+// each kernel tap, 6 pointers to input pixels (or to a zero row for padding).
+// The kernel reads the input in place: no im2col, no repack.
+//
+// Micro-kernel: 6 pixels x 16 output channels = 12 YMM accumulators.
+//   per 4 input channels: 2 weight loads (16 OC x 4 IC), 6 activation
+//   broadcasts, 12 dpbusd. K loop unrolled 4x.
+// Weights are packed once at init as [OC/16][tap][C/4][16 oc][4 ic].
+//
+// Epilogue modes (same float operations, same order, as conv2d_ternary_from_u8,
+// so outputs are bit-identical):
+//   0 = dequant + bias → fp32 (shortcut)
+//   1 = dequant + bias → ReLU → requant u8
+//   2 = dequant + bias + residual (u8 identity or fp32 shortcut) → ReLU → requant u8
+static void conv_nhwc_indirect(const uint8_t* const* ind, int npix, int taps, int C, int OC,
+                               const int8_t* wpack, const float* dq, const float* bias,
+                               int mode, float inv_out, uint8_t* out_u8, float* out_f32,
+                               const uint8_t* res_u8, float res_scale, const float* res_f32) {
+    const int n_ocb = OC / 16, n_pt = (npix + 5) / 6;
+    // OC block outermost: a 16-OC weight panel is reused across consecutive pixel tiles.
+    #pragma omp for collapse(2) schedule(static)
+    for (int ocb = 0; ocb < n_ocb; ocb++)
+        for (int pt = 0; pt < n_pt; pt++) {
+            __m256i a0 = _mm256_setzero_si256(), a1 = a0, a2 = a0, a3 = a0, a4 = a0, a5 = a0,
+                    a6 = a0, a7 = a0, a8 = a0, a9 = a0, a10 = a0, a11 = a0;
+            const int8_t* w = wpack + (size_t)ocb * taps * C * 16;
+            const uint8_t* const* ip = ind + (size_t)pt * taps * 6;
+            for (int t = 0; t < taps; t++, ip += 6) {
+                const uint8_t *p0 = ip[0], *p1 = ip[1], *p2 = ip[2], *p3 = ip[3], *p4 = ip[4], *p5 = ip[5];
+                #pragma GCC unroll 4
+                for (int c = 0; c < C; c += 4, w += 64) {
+                    __m256i w0 = _mm256_loadu_si256((const __m256i*)w);
+                    __m256i w1 = _mm256_loadu_si256((const __m256i*)(w + 32));
+                    __m256i b; int v;
+                    memcpy(&v, p0 + c, 4); b = _mm256_set1_epi32(v); a0 = _mm256_dpbusd_epi32(a0, b, w0); a1 = _mm256_dpbusd_epi32(a1, b, w1);
+                    memcpy(&v, p1 + c, 4); b = _mm256_set1_epi32(v); a2 = _mm256_dpbusd_epi32(a2, b, w0); a3 = _mm256_dpbusd_epi32(a3, b, w1);
+                    memcpy(&v, p2 + c, 4); b = _mm256_set1_epi32(v); a4 = _mm256_dpbusd_epi32(a4, b, w0); a5 = _mm256_dpbusd_epi32(a5, b, w1);
+                    memcpy(&v, p3 + c, 4); b = _mm256_set1_epi32(v); a6 = _mm256_dpbusd_epi32(a6, b, w0); a7 = _mm256_dpbusd_epi32(a7, b, w1);
+                    memcpy(&v, p4 + c, 4); b = _mm256_set1_epi32(v); a8 = _mm256_dpbusd_epi32(a8, b, w0); a9 = _mm256_dpbusd_epi32(a9, b, w1);
+                    memcpy(&v, p5 + c, 4); b = _mm256_set1_epi32(v); a10 = _mm256_dpbusd_epi32(a10, b, w0); a11 = _mm256_dpbusd_epi32(a11, b, w1);
+                }
+            }
+            __m256i acc[12] = {a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11};
+            const int oc0 = ocb * 16;
+            const __m256 dq0 = _mm256_loadu_ps(dq + oc0), dq1 = _mm256_loadu_ps(dq + oc0 + 8);
+            const __m256 bi0 = _mm256_loadu_ps(bias + oc0), bi1 = _mm256_loadu_ps(bias + oc0 + 8);
+            const __m256 zero = _mm256_setzero_ps(), iv = _mm256_set1_ps(inv_out), rs = _mm256_set1_ps(res_scale);
+            const __m256i lo = _mm256_setzero_si256(), hi = _mm256_set1_epi32(255);
+            for (int i = 0; i < 6; i++) {
+                const int pix = pt * 6 + i;
+                if (pix >= npix) break;          // tail tile: extra lanes duplicate the last pixel
+                const size_t o = (size_t)pix * OC + oc0;
+                __m256 v0 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(acc[2*i]),   dq0, bi0);
+                __m256 v1 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(acc[2*i+1]), dq1, bi1);
+                if (mode == 0) {
+                    _mm256_storeu_ps(out_f32 + o, v0);
+                    _mm256_storeu_ps(out_f32 + o + 8, v1);
+                    continue;
+                }
+                if (mode == 2) {
+                    if (res_u8) {
+                        __m256i r0 = _mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i*)(res_u8 + o)));
+                        __m256i r1 = _mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i*)(res_u8 + o + 8)));
+                        v0 = _mm256_add_ps(v0, _mm256_mul_ps(_mm256_cvtepi32_ps(r0), rs));
+                        v1 = _mm256_add_ps(v1, _mm256_mul_ps(_mm256_cvtepi32_ps(r1), rs));
+                    } else {
+                        v0 = _mm256_add_ps(v0, _mm256_loadu_ps(res_f32 + o));
+                        v1 = _mm256_add_ps(v1, _mm256_loadu_ps(res_f32 + o + 8));
+                    }
+                }
+                v0 = _mm256_max_ps(v0, zero);
+                v1 = _mm256_max_ps(v1, zero);
+                __m256i q0 = _mm256_min_epi32(_mm256_max_epi32(_mm256_cvtps_epi32(_mm256_mul_ps(v0, iv)), lo), hi);
+                __m256i q1 = _mm256_min_epi32(_mm256_max_epi32(_mm256_cvtps_epi32(_mm256_mul_ps(v1, iv)), lo), hi);
+                __m256i p16 = _mm256_permute4x64_epi64(_mm256_packus_epi32(q0, q1), 0xD8);
+                __m128i p8 = _mm_packus_epi16(_mm256_castsi256_si128(p16), _mm256_extracti128_si256(p16, 1));
+                _mm_storeu_si128((__m128i*)(out_u8 + o), p8);
+            }
+        }
+}
+
+// 64-byte aligned allocator: every 32-byte weight load then stays inside one cache line
+template <typename T>
+struct Align64Alloc {
+    using value_type = T;
+    Align64Alloc() noexcept = default;
+    template <typename U> Align64Alloc(const Align64Alloc<U>&) noexcept {}
+    T* allocate(size_t n) { return static_cast<T*>(::operator new(n * sizeof(T), std::align_val_t(64))); }
+    void deallocate(T* p, size_t) noexcept { ::operator delete(p, std::align_val_t(64)); }
+};
+template <typename T, typename U>
+bool operator==(const Align64Alloc<T>&, const Align64Alloc<U>&) { return true; }
+template <typename T, typename U>
+bool operator!=(const Align64Alloc<T>&, const Align64Alloc<U>&) { return false; }
+
+// Per-conv state for the NHWC path (fixed by the network, built once at init)
+struct NhwcConv {
+    int C = 0, OC = 0, H = 0, W = 0, k = 0, s = 0, pad = 0, OH = 0, OW = 0, npix = 0, taps = 0;
+    std::vector<int8_t, Align64Alloc<int8_t>> wpack;   // [OC/16][taps][C/4][16][4], 64-byte aligned
+    std::vector<float> dq, bias;          // dq = input_scale * oc_scale (same product as the NCHW path)
+    std::vector<const uint8_t*> ind;      // [pixel tile][tap][6]
+    const uint8_t* ind_base = nullptr;    // input buffer the table was built for
+};
+
 // ─── ResNet-18 INT8-Resident Forward Pass ───────────────────
 
 struct BasicBlockIndices { int conv1, conv2, shortcut; };
@@ -934,21 +1043,29 @@ class Engine {
 public:
     Model model;
     std::vector<BasicBlockIndices> blocks;
-    std::vector<I8KernelData> i8_kernels;  // for both ternary and shortcut convs
+    std::vector<I8KernelData> i8_kernels;  // NCHW packed kernels (kept only for the debug tools)
+    std::vector<NhwcConv> nhwc;            // NHWC packed kernels + indirection tables
 
     // Static scales per block
     float initial_relu_scale;
     std::vector<LayerScales> block_scales;
 
-    // Preallocated workspace — allocated once, reused across all conv calls
+    // Conv1 FP32 im2col workspace (and, with keep_reference_kernels, the NCHW im2col workspace)
     std::vector<uint8_t> ws_col_u8;
     std::vector<uint8_t> ws_col_packed;
 
-    // Preallocated activation buffers — zero malloc on hot path
-    Tensor ws_fp32_a, ws_fp32_b;   // conv1 output + shortcut
-    TensorU8 ws_u8_a, ws_u8_b, ws_u8_c;  // ping-pong activations
+    // Conv1 buffers (NCHW) — also used by the debug tools
+    Tensor ws_fp32_a, ws_fp32_b;
+    TensorU8 ws_u8_a, ws_u8_b, ws_u8_c;
 
-    void init(const Model& m, const char* scales_path) {
+    // NHWC activations: u8 ping-pong buffers + fp32 shortcut output
+    FastVec<uint8_t> act[3];
+    FastVec<float> sc_f32;
+    std::vector<uint8_t> zero_row;         // padding target for the indirection tables
+
+    // keep_reference_kernels: keep the NCHW im2col kernels and workspaces so
+    // main_debug / debug_dnnl can step through conv2d_ternary_from_u8.
+    void init(const Model& m, const char* scales_path, bool keep_reference_kernels = false) {
         model = m;
         i8_kernels.resize(model.convs.size());
         for (size_t i = 0; i < model.convs.size(); i++) {
@@ -956,6 +1073,8 @@ public:
                 prepare_ternary_kernel(model.convs[i], i8_kernels[i]);
             else if (i > 0)  // skip first conv (stays FP32 on FP32 input), prepare shortcuts
                 prepare_shortcut_kernel(model.convs[i], i8_kernels[i]);
+            // Production: the unpacked int8 copy is not needed once packed (keeps peak memory down)
+            if (i > 0 && !keep_reference_kernels) std::vector<int8_t>().swap(model.convs[i].weights_i8);
         }
 
         int idx = 1;
@@ -971,40 +1090,112 @@ public:
         // Load static scales from JSON
         load_scales(scales_path);
 
-        // Preallocate workspace with max size across all ternary conv layers
-        size_t max_col_u8 = 0, max_col_packed = 0;
-        for (size_t i = 0; i < model.convs.size(); i++) {
-            if (i == 0) continue;  // first conv is FP32 on FP32 input
-            auto& p = model.convs[i].p;
-            auto& kd = i8_kernels[i];
-            // Compute output spatial size for this layer
-            // We need the input size, which varies — use worst case
-            // For ResNet-18 CIFAR-10, max spatial is 32×32=1024 for layer1
-            // max col_rows is 512*3*3=4608 for layer4
-            int cr_pad4 = kd.col_rows_pad4;
-            int nkg = cr_pad4 / 4;
-            // Max spatial: conservatively use 1024 (32×32)
-            int max_spatial = 1024;
-            int cc8 = (max_spatial + 7) & ~7;
-            size_t cu = (size_t)cr_pad4 * max_spatial;
-            size_t cp = (size_t)(cc8/8) * nkg * 32;
-            if (cu > max_col_u8) max_col_u8 = cu;
-            if (cp > max_col_packed) max_col_packed = cp;
+        // NHWC kernels: every conv's input size and input scale are fixed by the network
+        nhwc.resize(model.convs.size());
+        int H = 32;  // conv1 output is 32x32 for CIFAR-10
+        for (size_t bi = 0; bi < blocks.size(); bi++) {
+            float in_scale = bi == 0 ? initial_relu_scale : block_scales[bi - 1].block_relu_out;
+            auto& b = blocks[bi];
+            int Hout = setup_nhwc(b.conv1, H, in_scale);
+            if (b.shortcut >= 0) setup_nhwc(b.shortcut, H, in_scale);
+            setup_nhwc(b.conv2, Hout, block_scales[bi].conv1_relu_out);
+            H = Hout;
+            if (!keep_reference_kernels)  // NCHW packed copies are replaced by the NHWC packs
+                for (int ci : {b.conv1, b.conv2, b.shortcut})
+                    if (ci >= 0) std::vector<int32_t>().swap(i8_kernels[ci].weights_packed);
         }
-        ws_col_u8.resize(max_col_u8);
-        ws_col_packed.resize(max_col_packed);
-        printf("Workspace: col_u8=%zuKB col_packed=%zuKB (preallocated once)\n",
-               max_col_u8/1024, max_col_packed/1024);
+        for (auto& a : act) a.resize(64 * 32 * 32);
+        sc_f32.resize(64 * 32 * 32);
+        zero_row.assign(512, 0);
 
-        // Preallocate activation buffers at max size (64*32*32 = 64KB u8, 256KB fp32)
+        auto& p0 = model.convs[0].p;
+        size_t conv1_col = (size_t)p0.in_channels * p0.kernel_h * p0.kernel_w * 32 * 32 * sizeof(float);
+        if (keep_reference_kernels) {
+            // NCHW im2col workspace, worst case across layers (spatial 32x32)
+            size_t max_col_u8 = conv1_col, max_col_packed = 0;
+            for (size_t i = 1; i < model.convs.size(); i++) {
+                int cr_pad4 = i8_kernels[i].col_rows_pad4;
+                max_col_u8 = std::max(max_col_u8, (size_t)cr_pad4 * 1024);
+                max_col_packed = std::max(max_col_packed, (size_t)(1024 / 8) * (cr_pad4 / 4) * 32);
+            }
+            ws_col_u8.resize(max_col_u8);
+            ws_col_packed.resize(max_col_packed);
+        } else {
+            // Production: only conv1's FP32 im2col workspace is needed
+            ws_col_u8.resize(conv1_col);
+        }
+
+        // Conv1 buffers at max size (64*32*32)
         ws_fp32_a = Tensor(1, 64, 32, 32);
         ws_fp32_b = Tensor(1, 64, 32, 32);
         ws_u8_a = TensorU8(1, 64, 32, 32, 1.0f);
         ws_u8_b = TensorU8(1, 64, 32, 32, 1.0f);
         ws_u8_c = TensorU8(1, 64, 32, 32, 1.0f);
 
-        printf("Engine: %zu convs, %zu blocks, INT8-resident + dpbusd\n",
-               model.convs.size(), blocks.size());
+        size_t wp = 0;
+        for (auto& L : nhwc) wp += L.wpack.size();
+        printf("Engine: %zu convs, %zu blocks, NHWC indirection + dpbusd, weights %.2f MB\n",
+               model.convs.size(), blocks.size(), wp / 1e6);
+    }
+
+    // Pack one conv's weights for the NHWC kernel. Returns its output height.
+    int setup_nhwc(int ci, int H, float in_scale) {
+        auto& p = model.convs[ci].p;
+        auto& kd = i8_kernels[ci];
+        NhwcConv& L = nhwc[ci];
+        L.C = p.in_channels; L.OC = p.out_channels; L.H = L.W = H; L.k = p.kernel_h;
+        L.s = p.stride; L.pad = p.padding; L.taps = L.k * L.k;
+        L.OH = L.OW = (H + 2 * L.pad - L.k) / L.s + 1; L.npix = L.OH * L.OW;
+        if (L.C % 4 || L.OC % 16 || L.C > (int)512 || kd.col_rows != kd.col_rows_pad4) {
+            fprintf(stderr, "NHWC path: unsupported conv %d (C=%d OC=%d)\n", ci, L.C, L.OC);
+            exit(1);
+        }
+        // Source: the NCHW packed int32 weights, byte j of group g = weight k = 4g + j,
+        // with k = ic * taps + tap.
+        const int ng = kd.num_k_groups;
+        auto wbyte = [&](int o, int k) -> int8_t {
+            return (int8_t)((uint32_t)kd.weights_packed[(size_t)o * ng + k / 4] >> (8 * (k % 4)));
+        };
+        L.wpack.resize((size_t)L.OC * L.taps * L.C);
+        for (int ocb = 0; ocb < L.OC / 16; ocb++)
+            for (int t = 0; t < L.taps; t++)
+                for (int cg = 0; cg < L.C / 4; cg++)
+                    for (int o = 0; o < 16; o++)
+                        for (int j = 0; j < 4; j++)
+                            L.wpack[((((size_t)ocb * L.taps + t) * (L.C / 4) + cg) * 16 + o) * 4 + j] =
+                                wbyte(ocb * 16 + o, (cg * 4 + j) * L.taps + t);
+        L.dq.resize(L.OC); L.bias.resize(L.OC);
+        for (int o = 0; o < L.OC; o++) { L.dq[o] = in_scale * kd.oc_scale[o]; L.bias[o] = kd.oc_bias[o]; }
+        L.ind.resize((size_t)((L.npix + 5) / 6) * L.taps * 6);
+        return L.OH;
+    }
+
+    // Build the indirection table the first time a conv sees a given input buffer.
+    // Called by every thread inside the parallel region; all threads take the same branch.
+    void ensure_ind(NhwcConv& L, const uint8_t* in) {
+        if (L.ind_base == in) return;
+        const int n_pt = (L.npix + 5) / 6;
+        #pragma omp for schedule(static)
+        for (int pt = 0; pt < n_pt; pt++)
+            for (int t = 0; t < L.taps; t++)
+                for (int i = 0; i < 6; i++) {
+                    int pix = std::min(pt * 6 + i, L.npix - 1);
+                    int oh = pix / L.OW, ow = pix % L.OW, kh = t / L.k, kw = t % L.k;
+                    int ih = oh * L.s - L.pad + kh, iw = ow * L.s - L.pad + kw;
+                    L.ind[((size_t)pt * L.taps + t) * 6 + i] =
+                        (ih >= 0 && ih < L.H && iw >= 0 && iw < L.W)
+                            ? in + ((size_t)ih * L.W + iw) * L.C : zero_row.data();
+                }
+        #pragma omp single
+        L.ind_base = in;
+    }
+
+    void run_nhwc(int ci, const uint8_t* in, int mode, float out_scale, uint8_t* out_u8, float* out_f32,
+                  const uint8_t* res_u8 = nullptr, float res_scale = 0.f, const float* res_f32 = nullptr) {
+        NhwcConv& L = nhwc[ci];
+        ensure_ind(L, in);
+        conv_nhwc_indirect(L.ind.data(), L.npix, L.taps, L.C, L.OC, L.wpack.data(), L.dq.data(), L.bias.data(),
+                           mode, mode ? 1.0f / out_scale : 0.f, out_u8, out_f32, res_u8, res_scale, res_f32);
     }
 
     void load_scales(const char* path) {
@@ -1047,148 +1238,135 @@ public:
     }
 
     // Profiling counters (accumulated across runs, divide by run count)
-    double prof_conv1_fp32 = 0, prof_ternary_im2col = 0, prof_ternary_gemm = 0;
-    double prof_epilogue = 0, prof_pool_fc = 0;
+    double prof_conv1_fp32 = 0, prof_ternary = 0, prof_pool_fc = 0;
     int prof_runs = 0;
 
     void print_profile(int nruns) {
-        double total = prof_conv1_fp32 + prof_ternary_im2col + prof_ternary_gemm + prof_pool_fc;
+        double total = prof_conv1_fp32 + prof_ternary + prof_pool_fc;
         printf("\n═══════════════════════════════════════════════════\n");
-        printf("ENGINE PROFILE (%d runs, 1T per-inference avg)\n", nruns);
+        printf("ENGINE PROFILE (%d runs, per-inference avg)\n", nruns);
         printf("═══════════════════════════════════════════════════\n");
-        printf("  Conv1 FP32+ReLU+quant:  %8.3f ms  (%4.1f%%)\n", prof_conv1_fp32/nruns, 100*prof_conv1_fp32/total);
-        printf("  Ternary im2col+repack:  %8.3f ms  (%4.1f%%)\n", prof_ternary_im2col/nruns, 100*prof_ternary_im2col/total);
-        printf("  Ternary GEMM+epilogue:  %8.3f ms  (%4.1f%%)\n", prof_ternary_gemm/nruns, 100*prof_ternary_gemm/total);
-        printf("  Pool+FC:                %8.3f ms  (%4.1f%%)\n", prof_pool_fc/nruns, 100*prof_pool_fc/total);
+        printf("  Conv1 FP32+ReLU+quant+NHWC: %8.3f ms  (%4.1f%%)\n", prof_conv1_fp32/nruns, 100*prof_conv1_fp32/total);
+        printf("  Ternary blocks (NHWC):      %8.3f ms  (%4.1f%%)\n", prof_ternary/nruns, 100*prof_ternary/total);
+        printf("  Pool+FC:                    %8.3f ms  (%4.1f%%)\n", prof_pool_fc/nruns, 100*prof_pool_fc/total);
         printf("  ─────────────────────────────────────────────\n");
-        printf("  TOTAL:                  %8.3f ms\n", total/nruns);
+        printf("  TOTAL:                      %8.3f ms\n", total/nruns);
         printf("═══════════════════════════════════════════════════\n");
     }
-    void reset_profile() { prof_conv1_fp32=prof_ternary_im2col=prof_ternary_gemm=prof_pool_fc=0; prof_runs=0; }
+    void reset_profile() { prof_conv1_fp32 = prof_ternary = prof_pool_fc = 0; prof_runs = 0; }
 
     std::vector<float> forward(const Tensor& input) {
         auto tnow = []{ return std::chrono::high_resolution_clock::now(); };
         auto tms = [](auto a, auto b){ return std::chrono::duration<double,std::milli>(b-a).count(); };
-
-        TensorU8* final_x = nullptr;
+        int final_idx = 0, final_c = 0, final_pix = 0;
 
         #pragma omp parallel if(omp_get_max_threads() > 1)
         {
             // ── Conv1 FP32: im2col (single) → GEMM+ReLU+quant (parallel over OC) ──
             auto t0 = tnow();
-            {
-                auto& p0 = model.convs[0].p;
-                int c1_oh = (input.h + 2*p0.padding - p0.kernel_h) / p0.stride + 1;
-                int c1_ow = (input.w + 2*p0.padding - p0.kernel_w) / p0.stride + 1;
-                int c1_cr = p0.in_channels * p0.kernel_h * p0.kernel_w;
-                int c1_cc = c1_oh * c1_ow;
+            auto& p0 = model.convs[0].p;
+            int c1_oh = (input.h + 2*p0.padding - p0.kernel_h) / p0.stride + 1;
+            int c1_ow = (input.w + 2*p0.padding - p0.kernel_w) / p0.stride + 1;
+            int c1_cr = p0.in_channels * p0.kernel_h * p0.kernel_w;
+            int c1_cc = c1_oh * c1_ow;
 
-                #pragma omp single
-                {
-                    ws_fp32_a.reshape(input.n, p0.out_channels, c1_oh, c1_ow);
-                    ws_u8_a.reshape(input.n, p0.out_channels, c1_oh, c1_ow, initial_relu_scale);
-                    // im2col into preallocated workspace
-                    im2col_fp32(input, 0, p0.kernel_h, p0.kernel_w,
-                                p0.stride, p0.padding, c1_oh, c1_ow,
-                                (float*)ws_col_u8.data());  // reuse u8 workspace for fp32 im2col
+            #pragma omp single
+            {
+                ws_fp32_a.reshape(input.n, p0.out_channels, c1_oh, c1_ow);
+                ws_u8_a.reshape(input.n, p0.out_channels, c1_oh, c1_ow, initial_relu_scale);
+                im2col_fp32(input, 0, p0.kernel_h, p0.kernel_w,
+                            p0.stride, p0.padding, c1_oh, c1_ow,
+                            (float*)ws_col_u8.data());
+            }
+
+            float inv_scale = 1.0f / initial_relu_scale;
+            const float* col_fp = (const float*)ws_col_u8.data();
+
+            #pragma omp for schedule(static)
+            for (int oc = 0; oc < (int)p0.out_channels; oc++) {
+                float* out = ws_fp32_a.ptr(0, oc);
+                const float* w = model.convs[0].weights_fp32.data() + oc * c1_cr;
+                float bias = model.convs[0].fused_bias[oc];
+
+                // GEMM: out = W × col + bias
+                memset(out, 0, c1_cc * sizeof(float));
+                for (int k = 0; k < c1_cr; k++) {
+                    const float* src = col_fp + k * c1_cc;
+                    __m256 wv = _mm256_set1_ps(w[k]);
+                    int j = 0;
+                    for (; j + 7 < c1_cc; j += 8)
+                        _mm256_storeu_ps(out+j, _mm256_fmadd_ps(wv, _mm256_loadu_ps(src+j), _mm256_loadu_ps(out+j)));
+                    for (; j < c1_cc; j++) out[j] += w[k] * src[j];
                 }
 
-                // Fused GEMM + ReLU + quantize — parallel over OC
-                float inv_scale = 1.0f / initial_relu_scale;
-                const float* col_fp = (const float*)ws_col_u8.data();
-
-                #pragma omp for schedule(static)
-                for (int oc = 0; oc < (int)p0.out_channels; oc++) {
-                    float* out = ws_fp32_a.ptr(0, oc);
-                    const float* w = model.convs[0].weights_fp32.data() + oc * c1_cr;
-                    float bias = model.convs[0].fused_bias[oc];
-
-                    // GEMM: out = W × col + bias
-                    memset(out, 0, c1_cc * sizeof(float));
-                    for (int k = 0; k < c1_cr; k++) {
-                        const float* src = col_fp + k * c1_cc;
-                        __m256 wv = _mm256_set1_ps(w[k]);
-                        int j = 0;
-                        for (; j + 7 < c1_cc; j += 8)
-                            _mm256_storeu_ps(out+j, _mm256_fmadd_ps(wv, _mm256_loadu_ps(src+j), _mm256_loadu_ps(out+j)));
-                        for (; j < c1_cc; j++) out[j] += w[k] * src[j];
-                    }
-
-                    // Fused: + bias → ReLU → quantize to u8
-                    __m256 bv = _mm256_set1_ps(bias);
-                    __m256 zero = _mm256_setzero_ps();
-                    __m256 inv_v = _mm256_set1_ps(inv_scale);
-                    __m256i lo_i = _mm256_setzero_si256(), hi_i = _mm256_set1_epi32(255);
-                    uint8_t* dst_u8 = ws_u8_a.ptr(0, oc);
-                    int j = 0;
-                    for (; j + 7 < c1_cc; j += 8) {
-                        __m256 v = _mm256_add_ps(_mm256_loadu_ps(out+j), bv);
-                        v = _mm256_max_ps(v, zero);  // ReLU
-                        _mm256_storeu_ps(out+j, v);   // store FP32 (needed? only if ws_fp32_a used later)
-                        __m256i i32 = _mm256_cvtps_epi32(_mm256_mul_ps(v, inv_v));
-                        i32 = _mm256_min_epi32(_mm256_max_epi32(i32, lo_i), hi_i);
-                        __m256i p16 = _mm256_packus_epi32(i32, i32);
-                        p16 = _mm256_permute4x64_epi64(p16, 0xD8);
-                        _mm_storel_epi64((__m128i*)(dst_u8+j),
-                            _mm_packus_epi16(_mm256_castsi256_si128(p16), _mm256_castsi256_si128(p16)));
-                    }
-                    for (; j < c1_cc; j++) {
-                        float v = std::max(0.0f, out[j] + bias);
-                        out[j] = v;
-                        dst_u8[j] = (uint8_t)std::max(0, std::min(255, (int)roundf(v * inv_scale)));
-                    }
+                // Fused: + bias → ReLU → quantize to u8
+                __m256 bv = _mm256_set1_ps(bias);
+                __m256 zero = _mm256_setzero_ps();
+                __m256 inv_v = _mm256_set1_ps(inv_scale);
+                __m256i lo_i = _mm256_setzero_si256(), hi_i = _mm256_set1_epi32(255);
+                uint8_t* dst_u8 = ws_u8_a.ptr(0, oc);
+                int j = 0;
+                for (; j + 7 < c1_cc; j += 8) {
+                    __m256 v = _mm256_max_ps(_mm256_add_ps(_mm256_loadu_ps(out+j), bv), zero);
+                    __m256i i32 = _mm256_cvtps_epi32(_mm256_mul_ps(v, inv_v));
+                    i32 = _mm256_min_epi32(_mm256_max_epi32(i32, lo_i), hi_i);
+                    __m256i p16 = _mm256_packus_epi32(i32, i32);
+                    p16 = _mm256_permute4x64_epi64(p16, 0xD8);
+                    _mm_storel_epi64((__m128i*)(dst_u8+j),
+                        _mm_packus_epi16(_mm256_castsi256_si128(p16), _mm256_castsi256_si128(p16)));
+                }
+                for (; j < c1_cc; j++) {
+                    float v = std::max(0.0f, out[j] + bias);
+                    dst_u8[j] = (uint8_t)std::max(0, std::min(255, (int)roundf(v * inv_scale)));
                 }
             }
-            #pragma omp single nowait
-            { prof_conv1_fp32 += tms(t0, tnow()); }
 
-            // Ping-pong: each thread has local copies of the pointers
-            // (all identical, pointing to the same Engine-owned buffers)
-            TensorU8* x = &ws_u8_a;
-            TensorU8* out1 = &ws_u8_b;
-            TensorU8* out2 = &ws_u8_c;
+            // NCHW → NHWC for the ternary blocks (64 x 1024 bytes)
+            const int C0 = p0.out_channels;
+            #pragma omp for schedule(static)
+            for (int px = 0; px < c1_cc; px++)
+                for (int c = 0; c < C0; c++)
+                    act[0][(size_t)px * C0 + c] = ws_u8_a.data[(size_t)c * c1_cc + px];
+            auto t1 = tnow();
 
+            // ── Residual blocks, all NHWC. Buffer indices rotate like the old pointer ping-pong. ──
+            int xi = 0, o1 = 1, o2 = 2;
             for (size_t bi = 0; bi < blocks.size(); bi++) {
                 auto& blk = blocks[bi];
                 auto& sc = block_scales[bi];
+                float x_scale = bi == 0 ? initial_relu_scale : block_scales[bi - 1].block_relu_out;
 
-                // Conv1: all threads enter — single does im2col, for does GEMM
-                conv2d_ternary_from_u8(*x, model.convs[blk.conv1], i8_kernels[blk.conv1],
-                                       ws_col_u8.data(), ws_col_packed.data(),
-                                       1, nullptr, out1, sc.conv1_relu_out,
-                                       nullptr, nullptr, 0.0f,
-                                       &prof_ternary_im2col, &prof_ternary_gemm);
-
+                run_nhwc(blk.conv1, act[xi].data(), 1, sc.conv1_relu_out, act[o1].data(), nullptr);
                 if (blk.shortcut >= 0) {
-                    conv2d_ternary_from_u8(*x, model.convs[blk.shortcut], i8_kernels[blk.shortcut],
-                                           ws_col_u8.data(), ws_col_packed.data(),
-                                           0, &ws_fp32_b, out2, 0.0f,
-                                           nullptr, nullptr, 0.0f,
-                                           &prof_ternary_im2col, &prof_ternary_gemm);
-                    conv2d_ternary_from_u8(*out1, model.convs[blk.conv2], i8_kernels[blk.conv2],
-                                           ws_col_u8.data(), ws_col_packed.data(),
-                                           2, nullptr, out2, sc.block_relu_out,
-                                           nullptr, &ws_fp32_b, 0.0f,
-                                           &prof_ternary_im2col, &prof_ternary_gemm);
+                    run_nhwc(blk.shortcut, act[xi].data(), 0, 0.f, nullptr, sc_f32.data());
+                    run_nhwc(blk.conv2, act[o1].data(), 2, sc.block_relu_out, act[o2].data(), nullptr,
+                             nullptr, 0.f, sc_f32.data());
                 } else {
-                    conv2d_ternary_from_u8(*out1, model.convs[blk.conv2], i8_kernels[blk.conv2],
-                                           ws_col_u8.data(), ws_col_packed.data(),
-                                           2, nullptr, out2, sc.block_relu_out,
-                                           x, nullptr, x->scale,
-                                           &prof_ternary_im2col, &prof_ternary_gemm);
+                    run_nhwc(blk.conv2, act[o1].data(), 2, sc.block_relu_out, act[o2].data(), nullptr,
+                             act[xi].data(), x_scale, nullptr);
                 }
-                TensorU8* tmp = x;
-                x = out2;
-                out2 = tmp;
+                std::swap(xi, o2);
             }
 
-            // All threads agree on final x (same pointer rotation)
             #pragma omp single
-            { final_x = x; }
-        } // end omp parallel — threads go idle here, once per inference
+            {
+                prof_conv1_fp32 += tms(t0, t1);
+                prof_ternary += tms(t1, tnow());
+                const NhwcConv& L = nhwc[blocks.back().conv2];
+                final_idx = xi; final_c = L.OC; final_pix = L.npix;
+            }
+        } // end omp parallel
 
         auto tp = tnow();
-        Tensor pooled = avgpool_global_u8(*final_x);
+        // Global average pool on NHWC u8: integer sum per channel, then one float multiply
+        Tensor pooled(1, final_c, 1, 1);
+        const float inv = block_scales.back().block_relu_out / final_pix;
+        const uint8_t* a = act[final_idx].data();
+        for (int c = 0; c < final_c; c++) {
+            int32_t sum = 0;
+            for (int px = 0; px < final_pix; px++) sum += a[(size_t)px * final_c + c];
+            pooled.data[c] = sum * inv;
+        }
         auto result = fc_forward(pooled, model.fc);
         prof_pool_fc += tms(tp, tnow());
         prof_runs++;

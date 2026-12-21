@@ -13,7 +13,7 @@ int main(int argc, char** argv) {
 
     // Our engine
     Engine eng;
-    eng.init(m, argv[2]);
+    eng.init(m, argv[2], /*keep_reference_kernels=*/true);
 
     // oneDNN engine
     EngineDNNL eng_d;

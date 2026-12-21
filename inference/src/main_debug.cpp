@@ -128,7 +128,7 @@ int main(int argc, char** argv) {
     // Load model
     Model m = load_model(argv[1]);
     Engine engine;
-    engine.init(m, argv[2]);
+    engine.init(m, argv[2], /*keep_reference_kernels=*/true);
 
     // Load first test image
     FILE* f = fopen(argv[3], "rb");

@@ -21,14 +21,24 @@ export OMP_NUM_THREADS=6
 
 ## Results
 
-Benchmarked on Intel i5-13400F (Raptor Lake), AVX2 + AVX-VNNI, Linux x86_64. Median latency, 200 runs after 50 warmup.
+Benchmarked on Intel i5-13400F (Raptor Lake), AVX2 + AVX-VNNI, Linux x86_64, g++ 11.4.0, ONNX Runtime 1.23.2.
+Latency is the median of 3 runs, each pinned with `taskset` (1T: CPU 0; 6T: one thread per P-core, CPUs 0,2,4,6,8,10).
+Engine: 200 warmup + 2000 timed runs per run. ONNX Runtime: 100 warmup + 500 timed runs, `intra_op_num_threads` = thread count.
 
 | Method | 1-Thread | 6-Thread | Accuracy | Model Size |
 |--------|----------|----------|----------|------------|
-| PyTorch FP32 | 11.27 ms | 5.11 ms | 95.54% | 44.69 MB |
-| ONNX INT8 Dynamic | 4.38 ms | 2.54 ms | 95.48% | 11.23 MB |
-| ONNX INT8 Static | 2.24 ms | 0.88 ms | 95.43% | 11.23 MB |
-| **C++ Ternary Engine** | **3.71 ms** | **0.99 ms** | **94.46%** | **3.56 MB** |
+| PyTorch FP32 ¹ | 11.27 ms | 5.11 ms | 95.54% | 44.69 MB |
+| ONNX INT8 Dynamic ¹ | 4.38 ms | 2.54 ms | 95.48% | 11.23 MB |
+| ONNX INT8 Static | 2.31 ms | 0.68 ms | 95.43% | 11.23 MB |
+| C++ Ternary Engine, NCHW im2col (v1) | 3.54 ms | 0.98 ms | 94.46% | 3.56 MB |
+| **C++ Ternary Engine, NHWC indirection (current)** | **2.35 ms** | **0.48 ms** | **94.46%** | **3.56 MB** |
+
+¹ Earlier measurement (April 2026), not re-run with the pinned method.
+
+The current engine is 1.51x (1T) and 2.03x (6T) faster than v1, within 1.4% of ONNX Runtime INT8 Static
+single-threaded and 1.40x faster at 6 threads. Its logits are bit-identical to v1 on all 10,000 test images,
+and peak memory dropped from 49.8 MB to 34.4 MB.
+How we got there, with profiles: [docs/nhwc_indirection_2026-12-21.md](docs/nhwc_indirection_2026-12-21.md).
 
 ## Project Structure
 
@@ -44,10 +54,12 @@ docs/               # Optimization journal, presentations
 ## Technical Details
 
 - **Ternary weights:** 2-bit I2_S packing (4 weights per byte)
-- **VNNI acceleration:** `_mm256_dpbusd_epi32` spatial-packed GEMM
+- **VNNI acceleration:** `_mm256_dpbusd_epi32` micro-kernel, 6 pixels x 16 output channels (12 YMM accumulators), K loop unrolled 4x
+- **No im2col:** NHWC activations + an indirection buffer (pointers to input pixels per kernel tap), built once per layer; the kernel reads the input in place
 - **INT8-resident pipeline:** Activations stay in INT8 between layers (no FP32 intermediates)
-- **Optimized im2col:** Specialized 3x3 stride-1 implementation with memcpy-per-row
-- **Parallelism:** OpenMP over output channels and spatial tiles
+- **Fused epilogues:** dequant + bias (+ residual) + ReLU + requant written straight to the next layer's NHWC buffer
+- **Parallelism:** OpenMP over (output-channel block, pixel tile) pairs, one parallel region per inference
+- **Reference path:** the earlier NCHW im2col + spatial-packed 14-OC GEMM (`conv2d_ternary_from_u8`) is kept for the debug tools
 
 ## Build Requirements
 
@@ -127,20 +139,28 @@ Every optimization was driven by Intel VTune profiling. Key progression:
 | + im2col specialized | 5.4 ms | — | — | im2col was 30% of time, per-element bounds checks |
 | + INT8 shortcuts | 4.9 ms | — | — | FP32 shortcut convs were 20% of forward pass |
 | + 14-OC unrolled GEMM | 3.96 ms | 0.179 | 82% | MLAS disassembly: register-only accumulators |
-| **Final (1T)** | **3.71 ms** | **0.248** | **71.4%** | GEMM near-peak, im2col is remaining bottleneck |
+| NCHW final (v1, 1T) | 3.71 ms | 0.248 | 71.4% | GEMM near-peak, im2col is remaining bottleneck |
+| **+ NHWC indirection, no im2col (1T)** | **2.35 ms** | **0.277** | **58.3%** | Core Bound 37.7%, Memory Bound 1.9%: VNNI ports at 92% of measured peak |
 
-**Final VTune state (1T):**
+Latencies in this table were measured as each step landed; the last row uses the pinned method above (v1 re-measures at 3.54 ms that way).
+
+**Current engine (1T):** 37.7M instructions/inference (v1: 66.9M), IPC 3.52. The ternary convs issue 18.0M
+`vpdpbusd` per inference at 1.82 per cycle; a register-only loop on this core peaks at 1.99 per cycle.
+Lower IPC and Retiring than v1 are expected: almost every remaining instruction is a dpbusd competing for two ports.
+
+**v1 VTune state (1T):**
 - GEMM kernel: CPI = 0.179, Retiring = 82%, 256-bit VNNI uOps = 25.8%
 - Memory Bound: 7.1% (activations fit in L1/L2 at CIFAR-10 scale)
 - Backend Bound: 23.2%, Front-End Bound: 12.4%
 
-**6T VTune state:**
+**v1 6T VTune state:**
 - CPI = 0.440, Retiring = 53.4%, Memory Bound = 22.0%
 - OMP barriers: 23% of CPU time (libgomp spin-wait, ~57 syncs/inference)
 
 ## Documentation
 
 - **[Inference Pipeline](docs/inference_pipeline.md)** -- Data flow diagram, dpbusd kernel, memory layout, threading model ([visual HTML version](docs/inference_pipeline.html))
-- `docs/optimization_journal.md` -- 19 experiments with before/after measurements
+- **[NHWC indirection write-up](docs/nhwc_indirection_2026-12-21.md)** -- the path from 3.54 ms to 2.35 ms: profiles, disassembly, failed attempts, results
+- `docs/optimization_journal.md` -- 21 experiments with before/after measurements
 - `docs/presentation.html` -- Slide deck
 - `docs/engine_architecture.html` -- Engine data flow and design decisions

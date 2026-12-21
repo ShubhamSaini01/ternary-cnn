@@ -392,3 +392,45 @@ The two independent optimization paths are:
 These are independent changes. Either could close part of the 13% gap; both together could potentially match MLAS.
 
 **Takeaway**: At small spatial sizes (CIFAR-10), the data preparation overhead (im2col + barriers) matters more than GEMM tile efficiency. MLAS wins not because its GEMM is dramatically better instruction-for-instruction, but because it does almost zero work outside the GEMM.
+
+---
+
+## Experiment 21: NHWC + indirection buffer — im2col removed (2026-12-21) [SUCCESS]
+
+**Correction to Experiment 20.** Re-reading the MLAS `ConvSym` kernel operands: it *broadcasts activations*
+(4 input channels of one pixel, `vpbroadcastd` from the indirection pointer) and *loads weights as vectors*
+(16 output channels x 4 input channels, two `vmovdqu`). The tile is **6 pixels x 16 OC**, not 6 OC x 16 pixels.
+That is what lets MLAS skip im2col entirely: with NHWC activations, the 4 channels it broadcasts are already
+contiguous at each input pixel. Loads per dpbusd: MLAS 0.67, our 14-OC GEMM 1.29 (incl. 3 stack reloads).
+
+**Where ORT's time goes** (ORT 1.23.2 profiling, 1T): QLinearConv = 97.7% (2.317 ms/inference, 20 nodes);
+87% of perf samples are in one 6x16 `vpdpbusds` loop. ORT's whole conv time ≈ our GEMM alone (2.38 ms);
+our extra cost was im2col + repack (1.01 ms, 28.6%).
+
+**Change:** activations NHWC after conv1; per conv, an indirection table [pixel tile][tap][6 pointers]
+(padding → shared zero row), built once and cached; weights packed at init as [OC/16][tap][C/4][16][4];
+micro-kernel 6 px x 16 OC = 12 accumulators, K unrolled 4x; packed weights 64-byte aligned
+(1T 2.370 → 2.349 ms: unaligned 32-byte loads were splitting cache lines); epilogue modes 0/1/2 rewritten for NHWC with
+the same float operations in the same order. conv1 FP32 unchanged, its u8 output transposed to NHWC.
+
+**Correctness:** logits bit-identical to v1 on all 10,000 test images at 1T and 6T. Accuracy 94.46%.
+
+**Result (pinned, median of 3):**
+
+| | v1 (NCHW) | NHWC | ORT INT8 Static |
+|---|---|---|---|
+| 1T | 3.540 ms | **2.347 ms** | 2.314 ms |
+| 6T | 0.984 ms | **0.484 ms** | 0.679 ms |
+
+Peak RSS 49.8 → 34.4 MB (the unpacked int8 and NCHW-packed weight copies are freed during init).
+1T profile: conv1+transpose 0.135 ms, ternary blocks 2.210 ms. perf: 37.7M instructions/inference (v1 66.9M),
+IPC 3.52 (v1 4.15). VTune: CPI 0.277, Retiring 58.3%, Core Bound 37.7%, Memory Bound 1.9%; the NHWC kernel
+is 93% of CPU time. VNNI utilisation: 18.0M dpbusd in 9.88M cycles = 1.82/cycle vs 1.99/cycle measured peak (92%).
+v1 GEMM alone ran at 87% of peak, but only 61% once im2col/repack time is included.
+
+**Things that did not help, tested on the way:** remainder kernels for the 14-OC tail (+13% 1T),
+evenly sized OC tiles with no dummy channels (+7% GEMM 1T), fused im2col+repack (+4.5% 1T, −4.2% 6T).
+Details: [nhwc_indirection_2026-12-21.md](nhwc_indirection_2026-12-21.md).
+
+**Takeaway:** the GEMM was already near peak; the 30% spent preparing its input was the gap to MLAS.
+Remaining headroom at 1T is ~0.2 ms (dpbusd floor 2.02 ms for the ternary convs at 4.48 GHz).

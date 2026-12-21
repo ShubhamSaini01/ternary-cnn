@@ -4,6 +4,12 @@ Detailed data flow through the INT8-resident ternary ResNet-18 engine.
 
 > **Visual version:** [inference_pipeline.html](inference_pipeline.html) (open locally or via GitHub Pages)
 
+> **Update (2026-12-21):** `Engine::forward` no longer uses im2col. After conv1, activations are NHWC and every
+> ternary conv runs an indirection-buffer dpbusd kernel (6 pixels x 16 output channels), 1.51x faster at 1T and
+> 2.03x at 6T with bit-identical outputs. See [nhwc_indirection_2026-12-21.md](nhwc_indirection_2026-12-21.md).
+> The im2col / spatial-repack / 14-OC GEMM path described below is the v1 design, still in `engine.h` as
+> `conv2d_ternary_from_u8` for the debug tools.
+
 ## High-Level Overview
 
 ```mermaid
