@@ -19,6 +19,21 @@ export OMP_NUM_THREADS=6
 ./inference/build/ternary_infer export/ternary_resnet18.bin export/static_scales.json export/cifar10_test.bin 50 200
 ```
 
+## Inference checks
+
+Run `bash inference/tests/check.sh` on Linux with AVX2, FMA, GCC and OpenMP.
+GitHub Actions runs this on pull requests and pushes to main. It builds the
+production binary and checks the NHWC kernel against a scalar reference for
+1×1 and 3×3 convolutions, partial tiles and both residual formats. The
+sanitized test uses an AVX2 substitute for the ternary dot product. CPUs
+with AVX-VNNI also run the native kernel with one and two threads.
+
+For a full regression check on AVX-VNNI hardware, run
+`bash inference/tests/check.sh --accuracy` with the Quick Start exports in
+place. It requires at least 9,446 correct predictions on 10,000 CIFAR-10
+images. The model and test binaries are excluded from Git, so this step
+runs locally.
+
 ## Results
 
 Benchmarked on Intel i5-13400F (Raptor Lake), AVX2 + AVX-VNNI, Linux x86_64, g++ 11.4.0, ONNX Runtime 1.23.2.
